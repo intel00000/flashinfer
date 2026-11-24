@@ -691,6 +691,99 @@ def test_sm120_paged_prefill_rejects_nhd_pool():
 
 
 # ---------------------------------------------------------------------------
+# FP8 MMA forms
+# ---------------------------------------------------------------------------
+
+
+def _make_fp8_full_range(shape):
+    """FP8 tensor drawn from every finite E4M3 encoding."""
+    raw = torch.randint(0, 256, shape, dtype=torch.uint8, device="cuda")
+    raw[(raw & 0x7F) == 0x7F] -= 1  # 0x7f and 0xff encode NaN
+    return raw.view(torch.float8_e4m3fn)
+
+
+@pytest.mark.skipif(
+    _device is None or get_compute_capability(_device) != (12, 0),
+    reason="the forced FP8 MMA forms are validated on cc 12.0 only, not on SM121",
+)
+# D256/Q128/KV128 issues mma_qk/mma_pv; other configurations the single-buffer MMAs.
+@pytest.mark.parametrize(
+    "is_causal,D,q_len,kv_len", [(True, 64, 65, 2129), (False, 256, 129, 1920)]
+)
+def test_sm120_fp8_mma_forms_are_bitwise_identical(is_causal, D, q_len, kv_len):
+    """The legacy FP8 ``mma.sync`` form and the ``kind::mxf8f6f4`` form with unit
+    UE8M0 scales (the GeForce dispatch) accumulate the same products in FP32."""
+    from cutlass.cute.typing import Float32, Int32
+
+    from flashinfer.cute_dsl.attention.fmha.sm120.compile import (
+        FP8_MMA_FORM_AUTO,
+        FP8_MMA_FORM_LEGACY,
+        FP8_MMA_FORM_MXF8F6F4,
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+
+    Hq, Hkv = 4, 2
+    # Full-range operands round in the FP32 accumulators; keep scores O(1).
+    sm_scale = 1.0 / (16.0 * 448.0 * math.sqrt(D))
+    q = _make_fp8_full_range((q_len, Hq, D))
+    k = _make_fp8_full_range((kv_len, Hkv, D))
+    v = _make_fp8_full_range((kv_len, Hkv, D))
+    cu_q = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, kv_len], device="cuda", dtype=torch.int32)
+
+    def run(fp8_mma_form):
+        # The specialization and launch of sm120_fmha_fp8_ragged_prefill.
+        kernel = compile_sm120_fmha_fp8_ragged_kernel(
+            in_dtype=q.dtype,
+            out_dtype=torch.float16,
+            num_qo_heads=Hq,
+            num_kv_heads=Hkv,
+            head_dim=D,
+            is_causal=is_causal,
+            kv_tile=128,
+            q_tile=128,
+            device=q.device,
+            with_lse=True,
+            balanced_scheduler=is_causal,
+            fp8_mma_form=fp8_mma_form,
+        )
+        o = torch.empty_like(q, dtype=torch.float16)
+        lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
+        kernel(
+            q,
+            k,
+            v,
+            o,
+            lse,
+            Float32(sm_scale * math.log2(math.e)),
+            Float32(1.0),
+            None,  # skip_softmax_threshold
+            None,  # seqlens_kv
+            cu_q,
+            None,  # block_tables
+            cu_k,
+            Int32(q_len),
+            False,  # enable_pdl
+            None,  # kv_tile_ranges
+        )
+        return o, lse
+
+    legacy, legacy_lse = run(FP8_MMA_FORM_LEGACY)
+    for fp8_mma_form in (FP8_MMA_FORM_MXF8F6F4, FP8_MMA_FORM_AUTO):
+        o, lse = run(fp8_mma_form)
+        assert torch.equal(legacy.view(torch.int16), o.view(torch.int16))
+        assert torch.equal(legacy_lse.view(torch.int32), lse.view(torch.int32))
+
+    ref, ref_lse = _ref_fmha_and_lse(
+        q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), sm_scale, is_causal
+    )
+    # FP8 P quantization on full-range V exceeds the element-wise tolerance.
+    err = torch.linalg.vector_norm(legacy.float() - ref[0])
+    assert err < 0.05 * torch.linalg.vector_norm(ref[0])
+    torch.testing.assert_close(legacy_lse, ref_lse[0], atol=2e-3, rtol=2e-3)
+
+
+# ---------------------------------------------------------------------------
 # Error handling
 # ---------------------------------------------------------------------------
 
